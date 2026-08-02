@@ -6,7 +6,7 @@ finding subset displacements between reference and deformed images.
 """
 
 import numpy as np
-
+from scipy.interpolate import RectBivariateSpline
 
 def extract_subset(image, cx, cy, half_size):
     """
@@ -194,3 +194,155 @@ def compute_displacement_field_parallel(ref_image, def_image,
         scores[i, j] = score
 
     return xs, ys, u, v, scores
+def build_interpolator(image):
+    """
+    Build a bicubic spline interpolator for an image.
+
+    Wraps scipy's RectBivariateSpline to provide continuous access
+    to image intensity at any (possibly non-integer) coordinate,
+    plus its spatial gradients.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        Greyscale image (2D array).
+
+    Returns
+    -------
+    interp : RectBivariateSpline
+        Callable interpolator. Usage:
+          interp(y, x)              -> intensity at (x, y)
+          interp(y, x, dy=1)        -> gradient in y-direction at (x, y)
+          interp(y, x, dx=1)        -> gradient in x-direction at (x, y)
+
+    Notes
+    -----
+    Note the (y, x) argument order — scipy uses (row, column) convention.
+    kx=ky=3 selects bicubic (degree 3) spline in both directions.
+    """
+    H, W = image.shape
+    y_coords = np.arange(H)
+    x_coords = np.arange(W)
+    return RectBivariateSpline(y_coords, x_coords,
+                                image.astype(np.float64),
+                                kx=3, ky=3)
+
+
+def sample_subset_subpixel(interp, cx, cy, half_size,
+                             u=0.0, ux=0.0, uy=0.0,
+                             v=0.0, vx=0.0, vy=0.0):
+    """
+    Sample a subset from an interpolated image using a first-order shape function.
+
+    For each pixel offset (dx, dy) within the subset, computes the
+    warped location in the deformed image according to:
+        x' = cx + dx + u + ux*dx + uy*dy
+        y' = cy + dy + v + vx*dx + vy*dy
+
+    and samples the interpolator at that location.
+
+    Parameters
+    ----------
+    interp : RectBivariateSpline
+        Bicubic interpolator built via build_interpolator.
+    cx, cy : float
+        Reference subset centre.
+    half_size : int
+        Half the subset side length.
+    u, v : float
+        Translation components of the shape function.
+    ux, uy, vx, vy : float
+        Displacement gradients (first-order shape function).
+
+    Returns
+    -------
+    subset : np.ndarray
+        (2*half_size+1) x (2*half_size+1) array of interpolated intensities.
+    """
+    # local offsets within the subset, from -half_size to +half_size
+    offsets = np.arange(-half_size, half_size + 1)
+    dx_grid, dy_grid = np.meshgrid(offsets, offsets)
+
+    # warped coordinates in the deformed image (first-order shape function)
+    x_warped = cx + dx_grid + u + ux * dx_grid + uy * dy_grid
+    y_warped = cy + dy_grid + v + vx * dx_grid + vy * dy_grid
+
+    # sample the interpolator at every warped location
+    # grid=False tells scipy to treat inputs as coordinate pairs, not a mesh
+    return interp(y_warped, x_warped, grid=False)
+def warp_coordinates(cx, cy, half_size, p):
+    """
+    Apply a first-order shape function to a subset grid.
+
+    Given a subset centred at (cx, cy) in the reference image and a
+    6-parameter shape function vector p, returns the warped coordinates
+    for every pixel in the subset.
+
+    Parameters
+    ----------
+    cx, cy : float
+        Reference subset centre coordinates.
+    half_size : int
+        Half the subset side length.
+    p : np.ndarray or tuple
+        Shape function parameters (u, ux, uy, v, vx, vy).
+
+    Returns
+    -------
+    x_warped, y_warped : np.ndarray
+        (2*half_size+1) x (2*half_size+1) arrays of warped coordinates
+        in the deformed image.
+    """
+    u, ux, uy, v, vx, vy = p
+
+    offsets = np.arange(-half_size, half_size + 1)
+    dx_grid, dy_grid = np.meshgrid(offsets, offsets)
+
+    x_warped = cx + dx_grid + u + ux * dx_grid + uy * dy_grid
+    y_warped = cy + dy_grid + v + vx * dx_grid + vy * dy_grid
+
+    return x_warped, y_warped
+
+
+def zncc_subpixel(f, g_warped):
+    """
+    Compute ZNCC between the reference subset and a warped deformed subset.
+
+    Identical to zncc() but named separately for clarity in the
+    sub-pixel context. The reference subset f is fixed; g_warped is
+    obtained by sampling the interpolator at warped coordinates.
+
+    Parameters
+    ----------
+    f : np.ndarray
+        Reference subset (float64).
+    g_warped : np.ndarray
+        Warped deformed subset from sample_subset_subpixel (float64).
+
+    Returns
+    -------
+    score : float
+        ZNCC coefficient in [-1, 1].
+    """
+    return zncc(f, g_warped)
+
+
+def initial_guess_from_integer(dx_int, dy_int):
+    """
+    Convert integer-pixel displacement to a first-order shape function vector.
+
+    Newton-Raphson needs a 6-element initial guess. Given the integer
+    displacement from Week 3's solver, we assume zero displacement gradients
+    (no local stretch, rotation, or shear) as a starting point.
+
+    Parameters
+    ----------
+    dx_int, dy_int : int
+        Integer-pixel displacements from search_integer_displacement.
+
+    Returns
+    -------
+    p0 : np.ndarray
+        6-element shape function vector: (u, ux, uy, v, vx, vy).
+    """
+    return np.array([dx_int, 0.0, 0.0, dy_int, 0.0, 0.0], dtype=np.float64)
