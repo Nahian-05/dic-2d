@@ -82,3 +82,68 @@ def plot_displacement_field(xs, ys, u, v, scores=None,
         print(f"Saved: {save_path}")
 
     plt.show()
+
+def plot_strain_field(xs, ys, exx, eyy, exy,
+                       title="Strain field",
+                       save_path=None,
+                       symmetric_scale=True,
+                       show_microstrain=True):
+    """
+    Plot the three strain components as heatmaps side by side.
+
+    Parameters
+    ----------
+    xs, ys : np.ndarray
+        1D arrays of grid coordinates.
+    exx, eyy, exy : np.ndarray
+        2D strain component arrays.
+    title : str
+        Overall figure title.
+    save_path : str or None
+        If given, save the figure to this path.
+    symmetric_scale : bool
+        If True, use the same symmetric colour range across all three panels
+        (useful for comparing magnitudes). If False, each panel gets its own
+        scale (better for seeing detail in low-magnitude components).
+    show_microstrain : bool
+        If True, display values in microstrain (multiply by 1e6).
+        If False, display raw dimensionless strain.
+    """
+    scale = 1e6 if show_microstrain else 1.0
+    unit = "microstrain" if show_microstrain else "strain"
+
+    fields = [exx * scale, eyy * scale, exy * scale]
+    labels = [r"$\varepsilon_{xx}$", r"$\varepsilon_{yy}$", r"$\varepsilon_{xy}$"]
+
+    # decide colour range
+    if symmetric_scale:
+        # unified scale across all three panels
+        vmax = max(abs(f).max() for f in fields)
+        vmax = max(vmax, 1e-6)  # guard against zero fields
+        vmins = [-vmax] * 3
+        vmaxs = [vmax] * 3
+    else:
+        # per-panel scaling
+        vmaxs = [max(abs(f).max(), 1e-6) for f in fields]
+        vmins = [-v for v in vmaxs]
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+    for ax, field, label, vmin, vmax in zip(axes, fields, labels, vmins, vmaxs):
+        im = ax.imshow(field,
+                        extent=[xs.min(), xs.max(), ys.max(), ys.min()],
+                        cmap="RdBu_r", aspect="equal",
+                        vmin=vmin, vmax=vmax)
+        ax.set_title(f"{label} ({unit})")
+        ax.set_xlabel("x (px)")
+        ax.set_ylabel("y (px)")
+        plt.colorbar(im, ax=ax, fraction=0.046)
+
+    fig.suptitle(title, fontsize=14)
+    plt.tight_layout()
+
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"Saved: {save_path}")
+
+    plt.show()

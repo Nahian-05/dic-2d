@@ -346,3 +346,449 @@ def initial_guess_from_integer(dx_int, dy_int):
         6-element shape function vector: (u, ux, uy, v, vx, vy).
     """
     return np.array([dx_int, 0.0, 0.0, dy_int, 0.0, 0.0], dtype=np.float64)
+def compute_steepest_descent(interp, cx, cy, half_size, p):
+    """
+    Compute the steepest descent images for the first-order shape function.
+
+    For each pixel (dx, dy) in the subset, computes the 6-element gradient
+    of the warped intensity g(x', y') with respect to the shape function
+    parameters p = (u, ux, uy, v, vx, vy).
+
+    Parameters
+    ----------
+    interp : RectBivariateSpline
+        Bicubic interpolator for the deformed image.
+    cx, cy : float
+        Reference subset centre.
+    half_size : int
+        Half the subset side length.
+    p : np.ndarray
+        Current shape function estimate.
+
+    Returns
+    -------
+    sd : np.ndarray
+        Steepest descent array of shape (N_pixels, 6), where each row
+        contains (dg/du, dg/dux, dg/duy, dg/dv, dg/dvx, dg/dvy).
+    dx_flat, dy_flat : np.ndarray
+        Flattened local offsets from the subset centre (for reuse).
+    """
+    offsets = np.arange(-half_size, half_size + 1)
+    dx_grid, dy_grid = np.meshgrid(offsets, offsets)
+
+    # warped coordinates under current shape function estimate
+    x_w, y_w = warp_coordinates(cx, cy, half_size, p)
+
+    # image gradients at warped locations
+    gx = interp(y_w, x_w, dx=1, grid=False)  # note: scipy dx=1 -> derivative in first arg = y
+    gy = interp(y_w, x_w, dy=1, grid=False)  # scipy dy=1 -> derivative in second arg = x
+
+    # scipy convention: interp(y, x), so dx=1 means d/dy, dy=1 means d/dx
+    # rename for clarity: g_x is spatial gradient in image-x direction
+    g_x_img = gy  # derivative w.r.t. x (second argument to interp)
+    g_y_img = gx  # derivative w.r.t. y (first argument to interp)
+
+    # steepest descent images: 6 components per pixel
+    # dg/du = g_x,  dg/dux = g_x * dx,  dg/duy = g_x * dy
+    # dg/dv = g_y,  dg/dvx = g_y * dx,  dg/dvy = g_y * dy
+    sd_u  = g_x_img
+    sd_ux = g_x_img * dx_grid
+    sd_uy = g_x_img * dy_grid
+    sd_v  = g_y_img
+    sd_vx = g_y_img * dx_grid
+    sd_vy = g_y_img * dy_grid
+
+    # stack into (N_pixels, 6) matrix
+    sd = np.stack([sd_u.ravel(), sd_ux.ravel(), sd_uy.ravel(),
+                    sd_v.ravel(), sd_vx.ravel(), sd_vy.ravel()], axis=1)
+
+    return sd, dx_grid.ravel(), dy_grid.ravel()
+
+
+def refine_subpixel_nr(ref_image, interp, cx, cy, p0, half_size,
+                        max_iter=30, tol=1e-4):
+    """
+    Refine a subset displacement to sub-pixel accuracy using Newton-Raphson.
+
+    Iteratively optimises the ZNSSD correlation criterion over a first-order
+    shape function using the Gauss-Newton approximated Hessian (Vendroux &
+    Knauss 1998).
+
+    Parameters
+    ----------
+    ref_image : np.ndarray
+        Reference image (used to extract the fixed reference subset).
+    interp : RectBivariateSpline
+        Bicubic interpolator built from the deformed image.
+    cx, cy : int
+        Reference subset centre.
+    p0 : np.ndarray
+        Initial guess (6-element vector), typically from integer-pixel search.
+    half_size : int
+        Half the subset side length.
+    max_iter : int
+        Maximum NR iterations before giving up.
+    tol : float
+        Convergence tolerance on the L2 norm of parameter update.
+
+    Returns
+    -------
+    p : np.ndarray
+        Refined 6-element shape function vector.
+    zncc_score : float
+        Final ZNCC score after refinement.
+    n_iter : int
+        Number of iterations taken.
+    converged : bool
+        True if convergence tolerance was met before max_iter.
+    """
+    # extract reference subset (fixed throughout iteration)
+    f = extract_subset(ref_image, cx, cy, half_size)
+    f_mean = f.mean()
+    f_centred = f - f_mean
+    f_norm = np.sqrt(np.sum(f_centred ** 2))
+
+    if f_norm == 0:
+        # flat reference subset — can't correlate
+        return p0.copy(), 0.0, 0, False
+
+    f_normalised = f_centred / f_norm
+
+    p = p0.astype(np.float64).copy()
+
+    for iteration in range(max_iter):
+        # sample deformed image under current shape function
+        g = sample_subset_subpixel(interp, cx, cy, half_size, *p)
+        g_mean = g.mean()
+        g_centred = g - g_mean
+        g_norm = np.sqrt(np.sum(g_centred ** 2))
+
+        if g_norm == 0:
+            return p, 0.0, iteration, False
+
+        g_normalised = g_centred / g_norm
+
+        # residual (per-pixel intensity difference in the ZNSSD criterion)
+        residual = f_normalised - g_normalised  # shape (subset, subset)
+
+        # steepest descent images at current p
+        sd, _, _ = compute_steepest_descent(interp, cx, cy, half_size, p)
+        # sd has shape (N_pixels, 6)
+
+        # normalise steepest descent by g_norm (chain rule through the ZNSSD)
+        sd_normalised = sd / g_norm
+
+        # gradient of correlation criterion: -2 * sum(residual * sd)
+        # flatten residual to match sd's first dimension
+        residual_flat = residual.ravel()
+        gradient = -sd_normalised.T @ residual_flat  # shape (6,)
+
+        # Gauss-Newton Hessian approximation: H ~= sd^T @ sd
+        hessian = sd_normalised.T @ sd_normalised  # shape (6, 6)
+
+        # solve H * dp = -gradient  =>  dp = -H^-1 * gradient
+        try:
+            dp = np.linalg.solve(hessian, -gradient)
+        except np.linalg.LinAlgError:
+            # singular Hessian, iteration failed
+            return p, 0.0, iteration, False
+
+        # update
+        p = p + dp
+
+        # convergence check on parameter update norm
+        if np.linalg.norm(dp) < tol:
+            # compute final ZNCC for reporting
+            g_final = sample_subset_subpixel(interp, cx, cy, half_size, *p)
+            zncc_score = zncc(f, g_final)
+            return p, zncc_score, iteration + 1, True
+
+    # did not converge within max_iter
+    g_final = sample_subset_subpixel(interp, cx, cy, half_size, *p)
+    zncc_score = zncc(f, g_final)
+    return p, zncc_score, max_iter, False
+def compute_displacement_field_subpixel(ref_image, def_image,
+                                           half_subset=15, half_search=15,
+                                           grid_step=10, margin=None,
+                                           max_iter=30, tol=1e-4):
+    """
+    Compute the full-field sub-pixel displacement between two images.
+
+    For each grid point: (1) integer-pixel ZNCC search, then
+    (2) Newton-Raphson refinement to sub-pixel accuracy.
+
+    Parameters
+    ----------
+    ref_image, def_image : np.ndarray
+        Reference and deformed greyscale images.
+    half_subset : int
+        Half the correlation subset size (default 15 -> 31x31 subset).
+    half_search : int
+        Half the integer search window (default 15).
+    grid_step : int
+        Spacing between grid points in pixels (default 10).
+    margin : int or None
+        Border margin. If None, uses half_subset + half_search.
+    max_iter : int
+        Maximum NR iterations per grid point.
+    tol : float
+        NR convergence tolerance on parameter update norm.
+
+    Returns
+    -------
+    xs, ys : np.ndarray
+        1D arrays of grid coordinates.
+    u, v : np.ndarray
+        2D arrays of sub-pixel x- and y-displacements.
+    scores : np.ndarray
+        2D array of final ZNCC scores.
+    converged : np.ndarray
+        2D boolean array marking which grid points converged.
+    """
+    H, W = ref_image.shape
+
+    if margin is None:
+        margin = half_subset + half_search
+
+    xs = np.arange(margin, W - margin, grid_step)
+    ys = np.arange(margin, H - margin, grid_step)
+
+    u = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    v = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    scores = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    converged = np.zeros((len(ys), len(xs)), dtype=bool)
+
+    # build interpolator ONCE (expensive), reuse for every grid point
+    interp = build_interpolator(def_image)
+
+    for i, cy in enumerate(ys):
+        for j, cx in enumerate(xs):
+            # stage 1: integer-pixel search
+            dx_int, dy_int, _ = search_integer_displacement(
+                ref_image, def_image, cx, cy,
+                half_subset=half_subset, half_search=half_search
+            )
+
+            # stage 2: NR sub-pixel refinement
+            p0 = initial_guess_from_integer(dx_int, dy_int)
+            p_refined, score, _, conv = refine_subpixel_nr(
+                ref_image, interp, cx, cy, p0, half_subset,
+                max_iter=max_iter, tol=tol
+            )
+
+            u[i, j] = p_refined[0]
+            v[i, j] = p_refined[3]
+            scores[i, j] = score
+            converged[i, j] = conv
+
+        print(f"row {i+1}/{len(ys)} done")
+
+    return xs, ys, u, v, scores, converged
+
+
+def _process_single_point_subpixel(args):
+    """
+    Worker function for parallel sub-pixel field processing.
+    Module-level for multiprocessing.
+    """
+    (ref_image, def_image, cx, cy, half_subset, half_search,
+      max_iter, tol) = args
+
+    # integer stage
+    dx_int, dy_int, _ = search_integer_displacement(
+        ref_image, def_image, cx, cy,
+        half_subset=half_subset, half_search=half_search
+    )
+
+    # NR stage — build interp inside worker (each worker builds its own)
+    interp = build_interpolator(def_image)
+    p0 = initial_guess_from_integer(dx_int, dy_int)
+    p_refined, score, _, conv = refine_subpixel_nr(
+        ref_image, interp, cx, cy, p0, half_subset,
+        max_iter=max_iter, tol=tol
+    )
+
+    return p_refined[0], p_refined[3], score, conv
+
+
+def compute_displacement_field_subpixel_parallel(ref_image, def_image,
+                                                    half_subset=15, half_search=15,
+                                                    grid_step=10, margin=None,
+                                                    max_iter=30, tol=1e-4,
+                                                    n_workers=None):
+    """
+    Parallel version of compute_displacement_field_subpixel.
+
+    Note: builds interpolator inside each worker (small overhead per call).
+    For a shared interpolator would need mp.shared_memory, deferred to Week 5.
+    """
+    import multiprocessing as mp
+    import os
+
+    H, W = ref_image.shape
+
+    if margin is None:
+        margin = half_subset + half_search
+    if n_workers is None:
+        n_workers = os.cpu_count()
+
+    xs = np.arange(margin, W - margin, grid_step)
+    ys = np.arange(margin, H - margin, grid_step)
+
+    tasks = []
+    for cy in ys:
+        for cx in xs:
+            tasks.append((ref_image, def_image, cx, cy,
+                          half_subset, half_search, max_iter, tol))
+
+    print(f"Processing {len(tasks)} grid points across {n_workers} workers...")
+
+    with mp.Pool(processes=n_workers) as pool:
+        results = pool.map(_process_single_point_subpixel, tasks)
+
+    u = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    v = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    scores = np.zeros((len(ys), len(xs)), dtype=np.float64)
+    converged = np.zeros((len(ys), len(xs)), dtype=bool)
+
+    for idx, (u_val, v_val, score, conv) in enumerate(results):
+        i = idx // len(xs)
+        j = idx % len(xs)
+        u[i, j] = u_val
+        v[i, j] = v_val
+        scores[i, j] = score
+        converged[i, j] = conv
+
+    return xs, ys, u, v, scores, converged
+def compute_strain_naive(xs, ys, u, v):
+    """
+    Compute strain fields by naive central-difference differentiation of the
+    displacement field.
+
+    This is the baseline method. It does not include any smoothing — noise in
+    the displacement field is amplified directly into the strain field.
+    Use compute_strain_lsq for the recommended (smoothing-included) approach.
+
+    Parameters
+    ----------
+    xs, ys : np.ndarray
+        1D arrays of grid coordinates (pixel positions of the displacement
+        field grid points).
+    u, v : np.ndarray
+        2D displacement fields, shape (len(ys), len(xs)).
+
+    Returns
+    -------
+    exx : np.ndarray
+        du/dx normal strain, same shape as u.
+    eyy : np.ndarray
+        dv/dy normal strain, same shape as u.
+    exy : np.ndarray
+        0.5 * (du/dy + dv/dx) tensor shear strain, same shape as u.
+    """
+    # grid spacings in pixels
+    # xs and ys should be evenly spaced, so we can take a single dx / dy
+    dx = xs[1] - xs[0]
+    dy = ys[1] - ys[0]
+
+    # np.gradient uses central differences in the interior and forward/backward
+    # differences at the boundaries. Returns derivative in each axis direction.
+    # For a 2D array indexed [i, j] with i -> y, j -> x, we get (du_dy, du_dx).
+    du_dy, du_dx = np.gradient(u, dy, dx)
+    dv_dy, dv_dx = np.gradient(v, dy, dx)
+
+    exx = du_dx
+    eyy = dv_dy
+    exy = 0.5 * (du_dy + dv_dx)
+
+    return exx, eyy, exy
+def compute_strain_lsq(xs, ys, u, v, window_half=2):
+    """
+    Compute strain fields by pointwise local least-squares plane fitting.
+
+    At each grid point, fits a plane through the displacement values in a
+    (2*window_half+1) x (2*window_half+1) local window and extracts strain
+    components from the plane's slopes. This is the Pan-recommended approach
+    for DIC strain estimation — combines smoothing and differentiation
+    optimally.
+
+    Parameters
+    ----------
+    xs, ys : np.ndarray
+        1D arrays of grid coordinates.
+    u, v : np.ndarray
+        2D displacement fields.
+    window_half : int
+        Half-width of the local fitting window in grid points (default 2 -> 5x5
+        window of 25 grid points). Larger windows smooth more but blur real
+        strain gradients.
+
+    Returns
+    -------
+    exx, eyy, exy : np.ndarray
+        Strain components, same shape as u.
+    """
+    ny, nx = u.shape
+
+    # grid spacings in pixels
+    dx_px = xs[1] - xs[0]
+    dy_px = ys[1] - ys[0]
+
+    # preallocate outputs
+    exx = np.zeros_like(u)
+    eyy = np.zeros_like(u)
+    exy = np.zeros_like(u)
+
+    # local window offsets in grid units
+    offsets = np.arange(-window_half, window_half + 1)
+    dj_grid, di_grid = np.meshgrid(offsets, offsets)  # shape (win, win)
+    # convert grid offsets to pixel offsets
+    dx_win = dj_grid.ravel() * dx_px  # 1D array, length win^2
+    dy_win = di_grid.ravel() * dy_px
+
+    # build the design matrix for the plane fit: [1, dx, dy] per point
+    # this is the same for every grid point, so build it once
+    n_points = dx_win.size
+    A = np.column_stack([np.ones(n_points), dx_win, dy_win])  # shape (n_points, 3)
+
+    # normal equations pieces (also same for every grid point)
+    # for the fit z = A @ [a0, a1, a2], the LSQ solution is
+    # [a0, a1, a2] = (A^T A)^-1 A^T z
+    AtA_inv_At = np.linalg.pinv(A)  # shape (3, n_points), applies to any RHS
+
+    # loop over grid points
+    for i in range(ny):
+        for j in range(nx):
+            # figure out which window points are inside the grid
+            i_lo = max(0, i - window_half)
+            i_hi = min(ny, i + window_half + 1)
+            j_lo = max(0, j - window_half)
+            j_hi = min(nx, j + window_half + 1)
+
+            # extract the local displacement patches
+            u_patch = u[i_lo:i_hi, j_lo:j_hi]
+            v_patch = v[i_lo:i_hi, j_lo:j_hi]
+
+            # if we hit a boundary, build a smaller design matrix on the fly
+            if u_patch.shape != (2 * window_half + 1, 2 * window_half + 1):
+                # boundary case: rebuild A for the reduced window
+                loc_i = np.arange(i_lo - i, i_hi - i)
+                loc_j = np.arange(j_lo - j, j_hi - j)
+                dj_loc, di_loc = np.meshgrid(loc_j, loc_i)
+                dx_loc = dj_loc.ravel() * dx_px
+                dy_loc = di_loc.ravel() * dy_px
+                A_loc = np.column_stack([np.ones(dx_loc.size), dx_loc, dy_loc])
+                fit_u = np.linalg.lstsq(A_loc, u_patch.ravel(), rcond=None)[0]
+                fit_v = np.linalg.lstsq(A_loc, v_patch.ravel(), rcond=None)[0]
+            else:
+                # full window: reuse precomputed pseudoinverse
+                fit_u = AtA_inv_At @ u_patch.ravel()
+                fit_v = AtA_inv_At @ v_patch.ravel()
+
+            # fit_u = [a0, a1, a2] where a1 = du/dx, a2 = du/dy
+            # fit_v = [b0, b1, b2] where b1 = dv/dx, b2 = dv/dy
+            exx[i, j] = fit_u[1]
+            eyy[i, j] = fit_v[2]
+            exy[i, j] = 0.5 * (fit_u[2] + fit_v[1])
+
+    return exx, eyy, exy
